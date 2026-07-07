@@ -75,10 +75,12 @@ class DataDreamDataset(Dataset):
         n_template=None,
         identifier="sks ",
         target_class_idx=None,
+        tokenizer_2=None,
     ):
         self.size = size
         self.center_crop = center_crop
         self.tokenizer = tokenizer
+        self.tokenizer_2 = tokenizer_2
         self.tokenizer_max_length = tokenizer_max_length
         self.dataset = dataset
         self.n_shot = n_shot
@@ -161,6 +163,14 @@ class DataDreamDataset(Dataset):
         )
         example["instance_prompt_ids"] = text_inputs.input_ids
         example["instance_attention_mask"] = text_inputs.attention_mask
+        if self.tokenizer_2 is not None:
+            text_inputs_2 = tokenize_prompt(
+                self.tokenizer_2,
+                instance_prompt,
+                tokenizer_max_length=self.tokenizer_max_length,
+            )
+            example["instance_prompt_ids_2"] = text_inputs_2.input_ids
+            example["instance_attention_mask_2"] = text_inputs_2.attention_mask
         return example
     
 def tokenize_prompt(tokenizer, prompt, tokenizer_max_length=None):
@@ -266,9 +276,21 @@ def main(args):
         )
     elif args.pretrained_model_name_or_path:
         tokenizer = AutoTokenizer.from_pretrained(
-            #args.pretrained_model_name_or_path,
-            'stabilityai/stable-diffusion-2-base', ## added
+            args.pretrained_model_name_or_path,
             subfolder="tokenizer",
+            revision=args.revision,
+            use_fast=False,
+        )
+
+    # Detect SDXL (has a second text encoder) for dual-encoder conditioning
+    is_sdxl = os.path.isdir(
+        os.path.join(args.pretrained_model_name_or_path, "text_encoder_2")
+    )
+    tokenizer_2 = None
+    if is_sdxl:
+        tokenizer_2 = AutoTokenizer.from_pretrained(
+            args.pretrained_model_name_or_path,
+            subfolder="tokenizer_2",
             revision=args.revision,
             use_fast=False,
         )
@@ -288,6 +310,25 @@ def main(args):
         revision=args.revision,
         variant=args.variant,
     )
+    # SDXL second text encoder (frozen; supplies pooled embeds for added_cond_kwargs)
+    text_encoder_2 = None
+    if is_sdxl:
+        te2_config = PretrainedConfig.from_pretrained(
+            args.pretrained_model_name_or_path,
+            subfolder="text_encoder_2",
+            revision=args.revision,
+        )
+        te2_cls_name = te2_config.architectures[0]
+        if te2_cls_name == "CLIPTextModelWithProjection":
+            from transformers import CLIPTextModelWithProjection
+            text_encoder_2 = CLIPTextModelWithProjection.from_pretrained(
+                args.pretrained_model_name_or_path,
+                subfolder="text_encoder_2",
+                revision=args.revision,
+                variant=args.variant,
+            )
+        else:
+            raise ValueError(f"Unsupported text_encoder_2 class: {te2_cls_name}")
     try:
         vae = AutoencoderKL.from_pretrained(
             args.pretrained_model_name_or_path,
@@ -308,6 +349,8 @@ def main(args):
     )
 
     text_encoder.requires_grad_(False)
+    if text_encoder_2 is not None:
+        text_encoder_2.requires_grad_(False)
 
     # We only train the additional adapter LoRA layers
     if vae is not None:
@@ -327,6 +370,8 @@ def main(args):
     if vae is not None:
         vae.to(accelerator.device, dtype=weight_dtype)
     text_encoder.to(accelerator.device, dtype=weight_dtype)
+    if text_encoder_2 is not None:
+        text_encoder_2.to(accelerator.device, dtype=weight_dtype)
 
     if args.enable_xformers_memory_efficient_attention:
         if is_xformers_available():
@@ -516,6 +561,7 @@ def main(args):
         n_shot=args.n_shot,
         n_template=args.n_template,
         target_class_idx=args.target_class_idx,
+        tokenizer_2=tokenizer_2,
     )
 
     train_dataloader = torch.utils.data.DataLoader(
@@ -665,12 +711,31 @@ def main(args):
                 )
 
                 # Get the text embedding for conditioning
-                encoder_hidden_states = encode_prompt(
-                    text_encoder,
-                    batch["input_ids"],
-                    batch["attention_mask"],
-                    text_encoder_use_attention_mask=args.text_encoder_use_attention_mask,
-                )
+                if is_sdxl:
+                    encoder_hidden_states, pooled_prompt_embeds = encode_prompt_sdxl(
+                        text_encoder,
+                        text_encoder_2,
+                        batch["input_ids"],
+                        batch["input_ids_2"],
+                    )
+                    add_time_ids = torch.tensor(
+                        [[args.resolution, args.resolution, 0, 0, args.resolution, args.resolution]],
+                        dtype=encoder_hidden_states.dtype,
+                        device=accelerator.device,
+                    )
+                    add_time_ids = add_time_ids.repeat(encoder_hidden_states.shape[0], 1)
+                    added_cond_kwargs = {
+                        "text_embeds": pooled_prompt_embeds,
+                        "time_ids": add_time_ids,
+                    }
+                else:
+                    encoder_hidden_states = encode_prompt(
+                        text_encoder,
+                        batch["input_ids"],
+                        batch["attention_mask"],
+                        text_encoder_use_attention_mask=args.text_encoder_use_attention_mask,
+                    )
+                    added_cond_kwargs = None
 
                 if unwrap_model(unet).config.in_channels == channels * 2:
                     noisy_model_input = torch.cat(
@@ -683,6 +748,7 @@ def main(args):
                     timesteps,
                     encoder_hidden_states,
                     class_labels=None,
+                    added_cond_kwargs=added_cond_kwargs,
                     return_dict=False,
                 )[0]
 
@@ -973,6 +1039,18 @@ def encode_prompt(
 
     return prompt_embeds    
     
+def encode_prompt_sdxl(text_encoder, text_encoder_2, input_ids, input_ids_2):
+    # SDXL dual text encoder: concat penultimate hidden states + pooled embeds (te2)
+    input_ids = input_ids.to(text_encoder.device)
+    input_ids_2 = input_ids_2.to(text_encoder_2.device)
+    enc_out_1 = text_encoder(input_ids, output_hidden_states=True, return_dict=True)
+    hidden_1 = enc_out_1.hidden_states[-2]
+    enc_out_2 = text_encoder_2(input_ids_2, output_hidden_states=True, return_dict=True)
+    hidden_2 = enc_out_2.hidden_states[-2]
+    pooled_prompt_embeds = enc_out_2.text_embeds
+    encoder_hidden_states = torch.cat([hidden_1, hidden_2], dim=-1)
+    return encoder_hidden_states, pooled_prompt_embeds
+
 def save_model_card(
     repo_id: str,
     images=None,
@@ -1024,6 +1102,9 @@ def collate_fn(examples):
     }
     if has_attention_mask:
         batch["attention_mask"] = attention_mask
+    if "instance_prompt_ids_2" in examples[0]:
+        input_ids_2 = [example["instance_prompt_ids_2"] for example in examples]
+        batch["input_ids_2"] = torch.cat(input_ids_2, dim=0)
     return batch        
 
 args = parse_args()
