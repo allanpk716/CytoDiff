@@ -33,7 +33,7 @@ def get_pipe(model_type, model_dir, device, is_tqdm):
     if model_type not in ("sdxl1.0",):
         pipe = StableDiffusionPipeline.from_pretrained(
             model_dir,
-            revision="fp16",
+            variant="fp16",
             torch_dtype=torch.float16,
         )
     else:
@@ -180,6 +180,7 @@ class GenerateImage:
         n_shot,
         n_template,
         dataset,
+        lora_scale=1.0,
     ):
         self.pipe = pipe
         self.device = device
@@ -193,6 +194,7 @@ class GenerateImage:
         self.n_shot = n_shot
         self.n_template = n_template
         self.dataset = dataset
+        self.lora_scale = lora_scale
         self.dataset_name = get_dataset_name_for_template(dataset)
 
         self.resize_fn = tv.transforms.Resize(
@@ -209,7 +211,8 @@ class GenerateImage:
         images = outputs.images
         for image in images:
             fpath = ospj(save_dir, f"{count}.png")
-            image = image.resize((512, 512))
+            # Keep the pipeline's native resolution (sd2.1=512, sdxl=1024);
+            # the forced 512 downsample discarded SDXL resolution.
             image.save(fpath)
             count += 1
         return count
@@ -221,7 +224,7 @@ class GenerateImage:
             prompt_embeds = prompts
             prompts = None
 
-        lora_scale = 1 if self.mode == "datadream" else 0
+        lora_scale = self.lora_scale if self.mode == "datadream" else 0
 
         outputs = self.pipe(
             prompt=prompts,
@@ -301,6 +304,7 @@ def main(
     datadream_train_text_encoder: bool = True,
     is_tqdm: bool = True,
     is_dataset_wise_model: bool = False,
+    lora_scale: float = 1.0,
 ):
     if isinstance(n_set_split, str):
         n_set_split = int(n_set_split)
@@ -377,6 +381,7 @@ def main(
         n_shot=n_shot,
         n_template=n_template,
         dataset=dataset,
+        lora_scale=lora_scale,
     )
 
     iters = SUBSET_NAMES[dataset]
